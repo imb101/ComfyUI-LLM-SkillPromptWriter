@@ -4,7 +4,9 @@
 
 All home-grown nodes in one pack. The main one writes a prompt for a
 selected ComfyUI generation model (image / video / audio) through any
-OpenAI-compatible LLM server (llama.cpp, TabbyAPI, vLLM).
+OpenAI-compatible LLM server (llama.cpp, TabbyAPI, vLLM) — or through a
+local CLIP text model (wire Load CLIP, same mechanism as the native
+Generate Text node) when you have no separate LLM server.
 Name the target model and describe what you want in plain words; a
 per-model **skill file** teaches the
 LLM that model's prompting conventions, so e.g. "anime image of Link fighting
@@ -21,6 +23,14 @@ Inputs:
 - `api_key` - sent as `Authorization: Bearer <key>`; empty = no auth.
 - `llm_model` - dropdown of the models the server serves. Populated by the
   **Connect** button; empty = server default.
+- `clip` (optional) - a local text model, same mechanism as the native
+  Generate Text node: wire **Load CLIP** (text_encoders folder — Gemma,
+  Qwen-VL, ...) and the node writes the prompt locally
+  (`clip.tokenize -> clip.generate -> clip.decode`, streaming progress
+  while it writes). No LLM server needed; the server widgets are ignored
+  while wired. Multimodal `images` work the same when the CLIP model is
+  vision-capable; sampling uses `temperature` / `max_tokens` / `seed` with
+  the Generate Text node's other defaults.
 - `target_model` - dropdown of installed generation models (checkpoints,
   diffusion models, unets; sam3/seedvr excluded), with an empty none-entry
   first (empty + `<auto>` falls back to the `default` skill). Drives

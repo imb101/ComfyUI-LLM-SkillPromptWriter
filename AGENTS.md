@@ -14,6 +14,12 @@ All home-grown nodes live here, registered via `NODE_CLASS_MAPPINGS` in
   local LLM server and writes a prompt in the conventions of a target
   ComfyUI generation model. V3 (not classic) is required for the `images`
   Autogrow input.
+- The writer's optional `clip` input switches the transport to local
+  generation: `clip.tokenize -> clip.generate -> clip.decode`, reusing
+  `_generate_text` from `comfy_extras.nodes_textgen` so progress streams
+  like the native Generate Text node. No LLM server needed; the server
+  widgets are ignored while wired. The cache key carries the backend
+  ("clip" vs the server URL), so HTTP and CLIP results never collide.
 - `promptlib.py` — `PromptLibPrompt`, the versioned prompt library node.
   Classic V1 (`{"ui": ..., "result": ...}` return, `VALIDATE_INPUTS`); keep
   it V1. Star/unstar and the starred-only filter are `serialize:false` JS

@@ -10,6 +10,7 @@ from PIL import Image
 
 from aiohttp import web
 from comfy_api.latest import io
+from comfy_extras.nodes_textgen import _generate_text
 from server import PromptServer
 
 import folder_paths
@@ -164,21 +165,23 @@ def _encode_image(image) -> str:
 _RESULT_CACHE = {}
 
 
-def _cache_key(unique_id, seed, messages):
+def _cache_key(unique_id, seed, messages, backend=""):
     digest = hashlib.sha256(
         json.dumps(messages, ensure_ascii=False).encode()).hexdigest()
     try:
         seed = int(seed)
     except (TypeError, ValueError):
         seed = 0
-    return (str(unique_id), seed, digest)
+    return (str(unique_id), seed, digest, backend)
 
 
 class LLMSkillPromptWriter(io.ComfyNode):
     """Writes a prompt for a selected ComfyUI generation model (image/video/
-    audio) through an OpenAI-compatible LLM server. Each target model has a
-    skill file (skills/<name>.md, prefix-matched) that teaches the LLM that
-    model's prompting conventions and output structure."""
+    audio), either through an OpenAI-compatible LLM server or a local CLIP
+    text model (wire Load CLIP, same mechanism as the Generate Text node).
+    Each target model has a skill file (skills/<name>.md, prefix-matched)
+    that teaches the writer that model's prompting conventions and output
+    structure."""
 
     @classmethod
     def define_schema(cls):
@@ -192,9 +195,10 @@ class LLMSkillPromptWriter(io.ComfyNode):
             node_id="LLMSkillPromptWriter",
             display_name="LLM Skill Prompt Writer",
             category="LLM Prompt Writer",
-            description="Write a prompt for a target ComfyUI generation model "
-                        "through an OpenAI-compatible LLM server, following "
-                        "that model's skill file conventions.",
+            description="Write a prompt for a target ComfyUI generation "
+                        "model through an OpenAI-compatible LLM server or a "
+                        "local CLIP text model, following that model's skill "
+                        "file conventions.",
             inputs=[
                 io.String.Input("server_url",
                     default=settings.get("server_url", "http://127.0.0.1:8080"),
@@ -209,6 +213,11 @@ class LLMSkillPromptWriter(io.ComfyNode):
                     tooltip="Model id served by the LLM server. Empty = let "
                            "the server use its default. The Connect button "
                            "fills this list from the server's /v1/models."),
+                io.Clip.Input("clip", optional=True,
+                    tooltip="A local text model, same as the Generate Text "
+                           "node: wire Load CLIP and this node writes the "
+                           "prompt locally with it — no LLM server needed. "
+                           "Server settings are ignored while wired."),
                 io.Combo.Input("target_model", options=[""] + scan_target_models(),
                     tooltip="The ComfyUI generation model this prompt is "
                            "written for. Its name drives the <auto> skill "
@@ -267,7 +276,7 @@ class LLMSkillPromptWriter(io.ComfyNode):
     def execute(cls, server_url, api_key, llm_model, target_model,
                 guidance_prompt, temperature, max_tokens,
                 model=None, images=None, image_caption="", lora_vocab="",
-                skill="<auto>", extra_instructions="", seed=0):
+                skill="<auto>", extra_instructions="", seed=0, clip=None):
         unique_id = cls.hidden.unique_id if cls.hidden else None
 
         target = target_model
@@ -313,36 +322,57 @@ class LLMSkillPromptWriter(io.ComfyNode):
             {"role": "user", "content": user_content},
         ]
 
-        key = _cache_key(unique_id, seed, messages)
+        backend = "clip" if clip is not None else _normalize_base_url(server_url)
+        key = _cache_key(unique_id, seed, messages, backend)
         if key in _RESULT_CACHE:
             return io.NodeOutput(*_RESULT_CACHE[key])
 
-        payload = {
-            "messages": messages,
-            "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
-            "stream": False,
-        }
-        llm_id = (llm_model or "").strip()
-        if llm_id:
-            payload["model"] = llm_id
-        if not llm_id or "qwen3" in llm_id.lower():
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if clip is not None:
+            # Local generation: the same messages through the Generate Text
+            # mechanism (clip.tokenize -> clip.generate -> clip.decode),
+            # streaming progress like the native node does.
+            image_tensors = [batch[0:1] for batch in (images or {}).values()
+                             if batch is not None]
+            clip_user = user
+            if image_tensors:
+                clip_user = ("The source images are attached. The finished "
+                             "prompt must preserve everything anchored in "
+                             "them.\n" + user)
+            tokens = clip.tokenize(
+                clip_user, system_prompt=system,
+                image=image_tensors[0] if image_tensors else None,
+                images=image_tensors[1:] or None)
+            text = _generate_text(
+                clip, tokens, unique_id,
+                do_sample=True, max_length=int(max_tokens),
+                temperature=float(temperature), seed=int(seed))
+        else:
+            payload = {
+                "messages": messages,
+                "temperature": float(temperature),
+                "max_tokens": int(max_tokens),
+                "stream": False,
+            }
+            llm_id = (llm_model or "").strip()
+            if llm_id:
+                payload["model"] = llm_id
+            if not llm_id or "qwen3" in llm_id.lower():
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
 
-        headers = _headers(api_key)
+            headers = _headers(api_key)
 
-        url = _normalize_base_url(server_url) + "/v1/chat/completions"
-        resp = requests.post(url, json=payload, headers=headers, timeout=300)
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"LLM server returned HTTP {resp.status_code} from {url}: "
-                f"{resp.text[:500]}")
+            url = _normalize_base_url(server_url) + "/v1/chat/completions"
+            resp = requests.post(url, json=payload, headers=headers, timeout=300)
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"LLM server returned HTTP {resp.status_code} from {url}: "
+                    f"{resp.text[:500]}")
 
-        data = resp.json()
-        try:
-            text = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise RuntimeError("Unexpected LLM response shape: " + json.dumps(data)[:500])
+            data = resp.json()
+            try:
+                text = data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                raise RuntimeError("Unexpected LLM response shape: " + json.dumps(data)[:500])
 
         result = split_negative(_sanitize_output(text)) + (skill_used,)
         _RESULT_CACHE[key] = result
