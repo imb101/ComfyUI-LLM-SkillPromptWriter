@@ -238,11 +238,12 @@ class LLMSkillPromptWriter(io.ComfyNode):
                            "video or image-to-image jobs (what is visibly in "
                            "the first frame). The skill anchors the generated "
                            "prompt to it."),
-                io.String.Input("lora_vocab", default="", multiline=True, optional=True,
-                    tooltip="Trigger words / prompt vocabulary for the target "
-                           "LoRA, injected into the request for the widest "
-                           "context. Chain a LoRA Vocab node here, or paste "
-                           "it inline."),
+                io.String.Input("lora_vocab", optional=True, force_input=True,
+                    tooltip="Output of a LoRA Vocab node: chains into the "
+                           "writer. Chain several vocab nodes together via "
+                           "the vocab node's chained_vocab input. Right-click "
+                           "this input and 'Convert to widget' to paste text "
+                           "inline."),
                 io.Combo.Input("skill", options=skills, default="<auto>",
                     tooltip="<auto> resolves the skill by matching the "
                            "target model name to skills/*.md. Pick a named "
@@ -367,7 +368,7 @@ class LLMLoraVocab(io.ComfyNode):
                            "vocabulary of one LoRA. Name files after the LoRA "
                            "(better-boobs.md); symlink from the dataset "
                            "folder to keep them in sync."),
-                io.String.Input("chained_vocab", optional=True,
+                io.String.Input("chained_vocab", optional=True, force_input=True,
                     tooltip="Output of another LoRA Vocab node: chain vocab "
                            "files together. The chained text is prepended, "
                            "so wiring order is preserved (A -> B emits A's "

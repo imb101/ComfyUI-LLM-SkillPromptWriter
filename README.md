@@ -54,11 +54,13 @@ Per-LoRA vocabulary, one markdown file per LoRA in `vocab/`, named after the
 LoRA (e.g. `better-boobs.md` — symlink it from the dataset folder so edits
 stay in sync). The node lists the files in a dropdown and emits the file
 text; chain it into the writer's `lora_vocab` input so the LLM sees the
-LoRA's trigger words and prompt vocabulary as context. Vocab nodes chain
+LoRA's trigger words and prompt vocabulary as context. Both vocab inputs are
+sockets: wire a LoRA Vocab node into `lora_vocab`, and chain vocab nodes
 into each other through the optional `chained_vocab` input — the chained
 text is prepended, so wiring order is preserved (A → B emits A's vocab,
-then B's). Plain markdown, not OKF: the text goes straight into the
-prompt, so frontmatter would only add tokens.
+then B's). Right-click either input and "Convert to widget" to get a text
+field for inline pasting instead. Plain markdown, not OKF: the text goes
+straight into the prompt, so frontmatter would only add tokens.
 
 ## Node: Prompt Library (category `utils/promptlib`)
 

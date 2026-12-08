@@ -49,6 +49,10 @@ the user message ("Target model: ..."). No match falls back to `default.md`.
 - `LLMLoraVocab` also takes an optional `chained_vocab` input (another
   vocab node's output) and prepends it, so wiring order is preserved when
   chaining vocab files.
+- Both vocab inputs (`lora_vocab` on the writer, `chained_vocab` on the
+  vocab node) are `force_input` sockets, not text widgets — they exist to be
+  wired. The frontend's right-click "Convert to widget" restores a text
+  field for inline pasting. Don't drop `force_input` from either.
 - Storage is plain markdown, not OKF: the text goes straight into the prompt,
   so frontmatter would only add tokens.
 
