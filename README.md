@@ -1,5 +1,7 @@
 # ComfyUI-LLM-SkillPromptWriter
 
+![The nodes in this pack](nodes.jpg)
+
 All home-grown nodes in one pack. The main one writes a prompt for a
 selected ComfyUI generation model (image / video / audio) through any
 OpenAI-compatible LLM server (llama.cpp, TabbyAPI, vLLM).
