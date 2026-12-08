@@ -14,7 +14,7 @@ const post = (path, body) =>
 app.registerExtension({
     name: "LLMSkillPromptWriter.Connection",
     async nodeCreated(node) {
-        if (node.comfyClass !== "LLMSkillPromptWriter") return;
+        if (node.comfyClass !== "LLMConnectionServer") return;
 
         const widget = (name) => node.widgets.find((w) => w.name === name);
         const serverUrl = widget("server_url");

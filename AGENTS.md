@@ -9,17 +9,21 @@ decisions already made here. The ComfyUI root AGENTS.md still applies on top
 All home-grown nodes live here, registered via `NODE_CLASS_MAPPINGS` in
 `__init__.py`:
 
-- `nodes.py` — `LLMSkillPromptWriter` and `LLMLoraVocab`, both V3
-  (`io.ComfyNode`). The writer sends an OpenAI-compatible chat request to a
-  local LLM server and writes a prompt in the conventions of a target
-  ComfyUI generation model. V3 (not classic) is required for the `images`
-  Autogrow input.
-- The writer's optional `clip` input switches the transport to local
-  generation: `clip.tokenize -> clip.generate -> clip.decode`, reusing
-  `_generate_text` from `comfy_extras.nodes_textgen` so progress streams
-  like the native Generate Text node. No LLM server needed; the server
-  widgets are ignored while wired. The cache key carries the backend
-  ("clip" vs the server URL), so HTTP and CLIP results never collide.
+- `nodes.py` — `LLMSkillPromptWriter`, `LLMLoraVocab`, `LLMConnectionServer`
+  and `LLMConnectionClip`, all V3 (`io.ComfyNode`). The writer is
+  backend-agnostic: its required `connection` input (custom `LLM_CONNECTION`
+  type via `io.comfytype`) comes from a connector node. Keep backend widgets
+  off the writer — that split is deliberate. V3 (not classic) is required
+  for the `images` Autogrow input.
+- `LLMConnectionServer` carries the OpenAI API details (server_url, api_key,
+  llm_model) and the Connect/Test buttons; `LLMConnectionClip` wraps a Load
+  CLIP output. Both emit the connection handle: `{"kind": "server", ...}` /
+  `{"kind": "clip", clip}`.
+- The clip connection generates locally: `clip.tokenize -> clip.generate ->
+  clip.decode`, reusing `_generate_text` from `comfy_extras.nodes_textgen`
+  so progress streams like the native Generate Text node. The cache key
+  carries the backend ("clip" vs the server URL), so HTTP and CLIP results
+  never collide.
 - `promptlib.py` — `PromptLibPrompt`, the versioned prompt library node.
   Classic V1 (`{"ui": ..., "result": ...}` return, `VALIDATE_INPUTS`); keep
   it V1. Star/unstar and the starred-only filter are `serialize:false` JS
@@ -31,7 +35,8 @@ All home-grown nodes live here, registered via `NODE_CLASS_MAPPINGS` in
 - `image_nodes.py` — `PromptLibMatchAspectRatio`, classic V1.
 - `api.py` + `web/promptlib.js` — the library's routes and its
   dropdown/search frontend. `web/llm_skill_prompt_writer.js` — the
-  Connect/Test buttons. Each extension guards on its own node type; keep
+  Connect/Test buttons (on LLMConnectionServer). Each extension guards on
+  its own node type; keep
   frontend additions minimal.
 
 ## Target model input

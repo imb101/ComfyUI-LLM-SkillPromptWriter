@@ -33,6 +33,12 @@ OUTPUT_CONTRACT = (
     "No other text: no preamble, no code fences, no headings, no commentary."
 )
 
+# Handle produced by the connector nodes and consumed by the prompt writer:
+# {"kind": "server", server_url, api_key, llm_model} or {"kind": "clip", clip}.
+@io.comfytype(io_type="LLM_CONNECTION")
+class LLMConnection(io.ComfyTypeIO):
+    Type = dict
+
 
 def _sanitize_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
@@ -177,47 +183,28 @@ def _cache_key(unique_id, seed, messages, backend=""):
 
 class LLMSkillPromptWriter(io.ComfyNode):
     """Writes a prompt for a selected ComfyUI generation model (image/video/
-    audio), either through an OpenAI-compatible LLM server or a local CLIP
-    text model (wire Load CLIP, same mechanism as the Generate Text node).
-    Each target model has a skill file (skills/<name>.md, prefix-matched)
-    that teaches the writer that model's prompting conventions and output
-    structure."""
+    audio) through an LLM Connection node - either an OpenAI-compatible
+    server (LLM Connection (Server)) or a local CLIP text model
+    (LLM Connection (CLIP))). Each target model has a skill file
+    (skills/<name>.md, prefix-matched) that teaches the writer that model's
+    prompting conventions and output structure."""
 
     @classmethod
     def define_schema(cls):
-        settings = _load_settings()
         skills = ["<auto>"] + list_skills()
-        models = [""] + settings.get("llm_models", [])
-        default_model = settings.get("llm_model", "")
-        if default_model not in models:
-            default_model = ""
         return io.Schema(
             node_id="LLMSkillPromptWriter",
             display_name="LLM Skill Prompt Writer",
             category="LLM Prompt Writer",
             description="Write a prompt for a target ComfyUI generation "
-                        "model through an OpenAI-compatible LLM server or a "
-                        "local CLIP text model, following that model's skill "
-                        "file conventions.",
+                        "model through an LLM Connection node (OpenAI "
+                        "server or local CLIP text model), following that "
+                        "model's skill file conventions.",
             inputs=[
-                io.String.Input("server_url",
-                    default=settings.get("server_url", "http://127.0.0.1:8080"),
-                    tooltip="Base URL of the OpenAI-compatible LLM server "
-                           "(llama.cpp, TabbyAPI, vLLM...). "
-                           "/v1/chat/completions is appended automatically."),
-                io.String.Input("api_key",
-                    default=settings.get("api_key", ""),
-                    tooltip="Bearer token sent as Authorization: Bearer <key>. "
-                           "Empty if the server has no auth."),
-                io.Combo.Input("llm_model", options=models, default=default_model,
-                    tooltip="Model id served by the LLM server. Empty = let "
-                           "the server use its default. The Connect button "
-                           "fills this list from the server's /v1/models."),
-                io.Clip.Input("clip", optional=True,
-                    tooltip="A local text model, same as the Generate Text "
-                           "node: wire Load CLIP and this node writes the "
-                           "prompt locally with it — no LLM server needed. "
-                           "Server settings are ignored while wired."),
+                LLMConnection.Input("connection",
+                    tooltip="Wire an LLM Connection (Server) node for an "
+                           "OpenAI-compatible LLM server, or an LLM "
+                           "Connection (CLIP) node for a local text model."),
                 io.Combo.Input("target_model", options=[""] + scan_target_models(),
                     tooltip="The ComfyUI generation model this prompt is "
                            "written for. Its name drives the <auto> skill "
@@ -273,11 +260,21 @@ class LLMSkillPromptWriter(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, server_url, api_key, llm_model, target_model,
+    def execute(cls, connection, target_model,
                 guidance_prompt, temperature, max_tokens,
                 model=None, images=None, image_caption="", lora_vocab="",
-                skill="<auto>", extra_instructions="", seed=0, clip=None):
+                skill="<auto>", extra_instructions="", seed=0):
         unique_id = cls.hidden.unique_id if cls.hidden else None
+
+        kind = (connection or {}).get("kind")
+        if kind == "server":
+            backend = _normalize_base_url(connection.get("server_url", ""))
+        elif kind == "clip":
+            backend = "clip"
+        else:
+            raise ValueError("Wire an LLM Connection (Server) or LLM "
+                             "Connection (CLIP) node into the connection "
+                             "input.")
 
         target = target_model
         if model is not None and model.cached_patcher_init is not None:
@@ -322,12 +319,12 @@ class LLMSkillPromptWriter(io.ComfyNode):
             {"role": "user", "content": user_content},
         ]
 
-        backend = "clip" if clip is not None else _normalize_base_url(server_url)
         key = _cache_key(unique_id, seed, messages, backend)
         if key in _RESULT_CACHE:
             return io.NodeOutput(*_RESULT_CACHE[key])
 
-        if clip is not None:
+        if kind == "clip":
+            clip = connection["clip"]
             # Local generation: the same messages through the Generate Text
             # mechanism (clip.tokenize -> clip.generate -> clip.decode),
             # streaming progress like the native node does.
@@ -353,15 +350,15 @@ class LLMSkillPromptWriter(io.ComfyNode):
                 "max_tokens": int(max_tokens),
                 "stream": False,
             }
-            llm_id = (llm_model or "").strip()
+            llm_id = connection.get("llm_model", "")
             if llm_id:
                 payload["model"] = llm_id
             if not llm_id or "qwen3" in llm_id.lower():
                 payload["chat_template_kwargs"] = {"enable_thinking": False}
 
-            headers = _headers(api_key)
+            headers = _headers(connection.get("api_key", ""))
 
-            url = _normalize_base_url(server_url) + "/v1/chat/completions"
+            url = backend + "/v1/chat/completions"
             resp = requests.post(url, json=payload, headers=headers, timeout=300)
             if resp.status_code != 200:
                 raise RuntimeError(
@@ -416,14 +413,90 @@ class LLMLoraVocab(io.ComfyNode):
         return io.NodeOutput(text)
 
 
+class LLMConnectionServer(io.ComfyNode):
+    """OpenAI-compatible LLM server connection details for the skill prompt
+    writer. The Connect/Test buttons live on this node."""
+
+    @classmethod
+    def define_schema(cls):
+        settings = _load_settings()
+        models = [""] + settings.get("llm_models", [])
+        default_model = settings.get("llm_model", "")
+        if default_model not in models:
+            default_model = ""
+        return io.Schema(
+            node_id="LLMConnectionServer",
+            display_name="LLM Connection (Server)",
+            category="LLM Prompt Writer",
+            description="OpenAI-compatible LLM server connection (llama.cpp, "
+                        "TabbyAPI, vLLM...) for the LLM Skill Prompt Writer.",
+            inputs=[
+                io.String.Input("server_url",
+                    default=settings.get("server_url", "http://127.0.0.1:8080"),
+                    tooltip="Base URL of the OpenAI-compatible LLM server "
+                           "(llama.cpp, TabbyAPI, vLLM...). "
+                           "/v1/chat/completions is appended automatically."),
+                io.String.Input("api_key",
+                    default=settings.get("api_key", ""),
+                    tooltip="Bearer token sent as Authorization: Bearer <key>. "
+                           "Empty if the server has no auth."),
+                io.Combo.Input("llm_model", options=models, default=default_model,
+                    tooltip="Model id served by the LLM server. Empty = let "
+                           "the server use its default. The Connect button "
+                           "fills this list from the server's /v1/models."),
+            ],
+            outputs=[LLMConnection.Output()],
+            search_aliases=["LLM server", "OpenAI", "vllm", "tabby"],
+        )
+
+    @classmethod
+    def execute(cls, server_url, api_key, llm_model):
+        return io.NodeOutput({
+            "kind": "server",
+            "server_url": server_url,
+            "api_key": api_key,
+            "llm_model": (llm_model or "").strip(),
+        })
+
+
+class LLMConnectionClip(io.ComfyNode):
+    """Local text-model connection for the skill prompt writer: wraps a
+    Load CLIP output, the same mechanism as the native Generate Text node."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="LLMConnectionClip",
+            display_name="LLM Connection (CLIP)",
+            category="LLM Prompt Writer",
+            description="Local text model (Load CLIP) connection for the LLM "
+                        "Skill Prompt Writer - no LLM server needed.",
+            inputs=[
+                io.Clip.Input("clip",
+                    tooltip="A local text model, same as the Generate Text "
+                           "node: wire Load CLIP (text_encoders folder)."),
+            ],
+            outputs=[LLMConnection.Output()],
+            search_aliases=["local LLM", "gemma", "text model"],
+        )
+
+    @classmethod
+    def execute(cls, clip):
+        return io.NodeOutput({"kind": "clip", "clip": clip})
+
+
 NODE_CLASS_MAPPINGS = {
     "LLMSkillPromptWriter": LLMSkillPromptWriter,
     "LLMLoraVocab": LLMLoraVocab,
+    "LLMConnectionServer": LLMConnectionServer,
+    "LLMConnectionClip": LLMConnectionClip,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "LLMSkillPromptWriter": "LLM Skill Prompt Writer",
     "LLMLoraVocab": "LoRA Vocab",
+    "LLMConnectionServer": "LLM Connection (Server)",
+    "LLMConnectionClip": "LLM Connection (CLIP)",
 }
 
 

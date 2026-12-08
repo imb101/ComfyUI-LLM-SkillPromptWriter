@@ -3,10 +3,11 @@
 ![The nodes in this pack](nodes.jpg)
 
 All home-grown nodes in one pack. The main one writes a prompt for a
-selected ComfyUI generation model (image / video / audio) through any
-OpenAI-compatible LLM server (llama.cpp, TabbyAPI, vLLM) — or through a
-local CLIP text model (wire Load CLIP, same mechanism as the native
-Generate Text node) when you have no separate LLM server.
+selected ComfyUI generation model (image / video / audio). It takes its
+backend from an **LLM Connection** node - either an OpenAI-compatible
+server (llama.cpp, TabbyAPI, vLLM) or a local CLIP text model (same
+mechanism as the native Generate Text node, for when you have no
+separate LLM server).
 Name the target model and describe what you want in plain words; a
 per-model **skill file** teaches the
 LLM that model's prompting conventions, so e.g. "anime image of Link fighting
@@ -18,19 +19,9 @@ tags) with the matching negative.
 
 Inputs:
 
-- `server_url` - base URL of the LLM server; `/v1/chat/completions` is
-  appended automatically. Default `http://127.0.0.1:8080` (matches `llama.sh`).
-- `api_key` - sent as `Authorization: Bearer <key>`; empty = no auth.
-- `llm_model` - dropdown of the models the server serves. Populated by the
-  **Connect** button; empty = server default.
-- `clip` (optional) - a local text model, same mechanism as the native
-  Generate Text node: wire **Load CLIP** (text_encoders folder — Gemma,
-  Qwen-VL, ...) and the node writes the prompt locally
-  (`clip.tokenize -> clip.generate -> clip.decode`, streaming progress
-  while it writes). No LLM server needed; the server widgets are ignored
-  while wired. Multimodal `images` work the same when the CLIP model is
-  vision-capable; sampling uses `temperature` / `max_tokens` / `seed` with
-  the Generate Text node's other defaults.
+- `connection` - wire an **LLM Connection (Server)** node (OpenAI API
+  details) or an **LLM Connection (CLIP)** node (local text model) - see
+  below. The writer itself carries no server settings.
 - `target_model` - dropdown of installed generation models (checkpoints,
   diffusion models, unets; sam3/seedvr excluded), with an empty none-entry
   first (empty + `<auto>` falls back to the `default` skill). Drives
@@ -57,6 +48,29 @@ Inputs:
 
 Outputs: `prompt` (verbose positive), `negative_prompt` (empty when the model
 doesn't use one), `skill_used`.
+
+## Node: LLM Connections (category `LLM Prompt Writer`)
+
+Two connector nodes feed the writer's `connection` input, both outputting
+the `LLM_CONNECTION` type:
+
+- **LLM Connection (Server)** - OpenAI-compatible server details:
+  `server_url` (`/v1/chat/completions` appended automatically; default
+  `http://127.0.0.1:8080`, matches `llama.sh`), `api_key` (sent as
+  `Authorization: Bearer <key>`; empty = no auth), and the `llm_model`
+  dropdown populated by the **Connect** button (empty = server default).
+  This node carries the Connect/Test buttons.
+- **LLM Connection (CLIP)** - local text model, same mechanism as the
+  native Generate Text node: wire **Load CLIP** (text_encoders folder —
+  Gemma, Qwen-VL, ...) and the writer generates locally
+  (`clip.tokenize -> clip.generate -> clip.decode`, streaming progress
+  while it writes). No LLM server needed. Multimodal `images` work the
+  same when the CLIP model is vision-capable; sampling uses the writer's
+  `temperature` / `max_tokens` / `seed` with the Generate Text node's
+  other defaults.
+
+The result cache is backend-aware: the same request over server and CLIP
+never collides.
 
 ## Node: LoRA Vocab (category `LLM Prompt Writer`)
 
@@ -106,7 +120,8 @@ padded area unless a mask is supplied), `width`, `height`.
 
 ## Connect / Test buttons
 
-The node has two frontend buttons (web/llm_skill_prompt_writer.js):
+The **LLM Connection (Server)** node has two frontend buttons
+(web/llm_skill_prompt_writer.js):
 
 - **Connect** - calls the server's `/v1/models`, refills the `llm_model`
   dropdown, and saves `server_url`/`api_key`/`llm_models` to
