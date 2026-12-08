@@ -1,0 +1,7 @@
+[project]
+name = "comfyui-llm-skillpromptwriter"
+description = "Home-grown ComfyUI nodes: LLM skill prompt writer, LoRA vocab, versioned prompt library, match aspect ratio."
+version = "1.0.0"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []

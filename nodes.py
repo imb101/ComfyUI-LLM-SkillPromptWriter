@@ -1,0 +1,447 @@
+import base64
+import hashlib
+import json
+import os
+import re
+from io import BytesIO
+
+import requests
+from PIL import Image
+
+from aiohttp import web
+from comfy_api.latest import io
+from server import PromptServer
+
+import folder_paths
+
+SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")
+VOCAB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab")
+
+_TARGET_FOLDERS = ("checkpoints", "diffusion_models", "unet")
+_SKIP_SUBSTR = ("sam3", "seedvr")
+
+# Appended to every skill so the node can split the reply.
+OUTPUT_CONTRACT = (
+    "\n\nOUTPUT CONTRACT (exact):\n"
+    "1. The verbose positive prompt for the target model, following the "
+    "model rules above.\n"
+    "2. Then a final line that starts with 'NEGATIVE: ' followed by the "
+    "negative prompt for that model, or 'none' if the model does not use "
+    "one.\n"
+    "No other text: no preamble, no code fences, no headings, no commentary."
+)
+
+
+def _sanitize_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def _load_settings():
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_settings(new):
+    """Merge into settings.json so new nodes default to the last saved values."""
+    settings = _load_settings()
+    settings.update(new)
+    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2)
+
+
+def _headers(api_key):
+    headers = {"Content-Type": "application/json"}
+    key = (api_key or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def scan_target_models():
+    models = set()
+    for folder in _TARGET_FOLDERS:
+        try:
+            names = folder_paths.get_filename_list(folder)
+        except KeyError:
+            continue
+        for name in names:
+            if not any(s in name.lower() for s in _SKIP_SUBSTR):
+                models.add(name)
+    return sorted(models)
+
+
+def list_skills():
+    if not os.path.isdir(SKILLS_DIR):
+        return []
+    return sorted(f[:-3] for f in os.listdir(SKILLS_DIR) if f.endswith(".md"))
+
+
+def list_vocab():
+    if not os.path.isdir(VOCAB_DIR):
+        return []
+    return sorted(f[:-3] for f in os.listdir(VOCAB_DIR) if f.endswith(".md"))
+
+
+def match_skill(model: str) -> str:
+    """Longest skill key that prefixes the sanitized model filename (hyphens
+    ignored), so anima.md covers anima-base-* and anima-turbo-*."""
+    mk = _sanitize_key(os.path.basename(model)).replace("-", "")
+    best = None
+    for sk in list_skills():
+        if sk == "default":
+            continue
+        s = sk.replace("-", "")
+        if mk == s or mk.startswith(s):
+            if best is None or len(sk) > len(best):
+                best = sk
+    return best or "default"
+
+
+def pick_skill(model: str, skill_choice: str):
+    if skill_choice and skill_choice != "<auto>":
+        path = os.path.join(SKILLS_DIR, skill_choice + ".md")
+        if not os.path.isfile(path):
+            raise ValueError(f"Skill file not found: {skill_choice}.md")
+        used = skill_choice
+    else:
+        used = match_skill(model)
+        path = os.path.join(SKILLS_DIR, used + ".md")
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip(), used
+
+
+def split_negative(text: str):
+    m = re.search(r"(?im)^NEGATIVE:\s*", text)
+    if not m:
+        return text, ""
+    positive = text[: m.start()].strip()
+    negative = text[m.end():].strip()
+    if negative.lower() in ("none", "n/a", "-"):
+        negative = ""
+    return positive, negative
+
+
+def _normalize_base_url(url: str) -> str:
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("LLM server URL is empty.")
+    for suffix in ("/chat/completions", "/v1/chat/completions"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)]
+    if url.endswith("/v1"):
+        url = url[: -len("/v1")]
+    if not url.startswith(("http://", "https://")):
+        url = "http://" + url
+    return url
+
+
+def _sanitize_output(text: str) -> str:
+    text = text.strip()
+    text = re.sub(r"^```[a-zA-Z]*\s*\n?", "", text)
+    text = re.sub(r"\n?```\s*$", "", text)
+    text = re.sub(r"^(Here(?:'s| is)[^\n:]*:\s*)", "", text.strip())
+    return text.strip()
+
+
+def _encode_image(image) -> str:
+    """First frame of a ComfyUI IMAGE batch -> base64 JPEG data-url payload.
+    Downscaled to 1024 max side: vision backends downsample anyway and it
+    keeps the request payload small."""
+    img = Image.fromarray(
+        (image[0] * 255).clamp(0, 255).byte().cpu().numpy(), "RGB")
+    if max(img.size) > 1024:
+        img.thumbnail((1024, 1024))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+# {cache_key: (prompt, negative, skill_used)}
+_RESULT_CACHE = {}
+
+
+def _cache_key(unique_id, seed, messages):
+    digest = hashlib.sha256(
+        json.dumps(messages, ensure_ascii=False).encode()).hexdigest()
+    try:
+        seed = int(seed)
+    except (TypeError, ValueError):
+        seed = 0
+    return (str(unique_id), seed, digest)
+
+
+class LLMSkillPromptWriter(io.ComfyNode):
+    """Writes a prompt for a selected ComfyUI generation model (image/video/
+    audio) through an OpenAI-compatible LLM server. Each target model has a
+    skill file (skills/<name>.md, prefix-matched) that teaches the LLM that
+    model's prompting conventions and output structure."""
+
+    @classmethod
+    def define_schema(cls):
+        settings = _load_settings()
+        skills = ["<auto>"] + list_skills()
+        models = [""] + settings.get("llm_models", [])
+        default_model = settings.get("llm_model", "")
+        if default_model not in models:
+            default_model = ""
+        return io.Schema(
+            node_id="LLMSkillPromptWriter",
+            display_name="LLM Skill Prompt Writer",
+            category="LLM Prompt Writer",
+            description="Write a prompt for a target ComfyUI generation model "
+                        "through an OpenAI-compatible LLM server, following "
+                        "that model's skill file conventions.",
+            inputs=[
+                io.String.Input("server_url",
+                    default=settings.get("server_url", "http://127.0.0.1:8080"),
+                    tooltip="Base URL of the OpenAI-compatible LLM server "
+                           "(llama.cpp, TabbyAPI, vLLM...). "
+                           "/v1/chat/completions is appended automatically."),
+                io.String.Input("api_key",
+                    default=settings.get("api_key", ""),
+                    tooltip="Bearer token sent as Authorization: Bearer <key>. "
+                           "Empty if the server has no auth."),
+                io.Combo.Input("llm_model", options=models, default=default_model,
+                    tooltip="Model id served by the LLM server. Empty = let "
+                           "the server use its default. The Connect button "
+                           "fills this list from the server's /v1/models."),
+                io.Combo.Input("target_model", options=[""] + scan_target_models(),
+                    tooltip="The ComfyUI generation model this prompt is "
+                           "written for. Its name drives the <auto> skill "
+                           "match; the skill file from the skills/ folder "
+                           "drives structure and output format."),
+                io.Model.Input("model", optional=True,
+                    tooltip="Wire a generation model (checkpoint / unet "
+                           "loader) to use that model's file name instead of "
+                           "the target_model dropdown."),
+                io.String.Input("guidance_prompt", default="", multiline=True,
+                    tooltip="What you want generated, in plain words "
+                           "(e.g. 'anime image of Link fighting Ganon')."),
+                io.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.05),
+                io.Int.Input("max_tokens", default=1500, min=128, max=8192, step=128),
+                io.Autogrow.Input("images", optional=True,
+                    template=io.Autogrow.TemplatePrefix(
+                        io.Image.Input("image",
+                            tooltip="Source image for image-to-image or "
+                                   "image-to-video jobs, sent directly to a "
+                                   "multimodal LLM (first frame of a batch, "
+                                   "downscaled JPEG). Wire one and the next "
+                                   "slot appears; unplug and it shrinks "
+                                   "back."),
+                        prefix="image_", min=0, max=8)),
+                io.String.Input("image_caption", default="", multiline=True, optional=True,
+                    tooltip="Description of the source image for image-to-"
+                           "video or image-to-image jobs (what is visibly in "
+                           "the first frame). The skill anchors the generated "
+                           "prompt to it."),
+                io.String.Input("lora_vocab", default="", multiline=True, optional=True,
+                    tooltip="Trigger words / prompt vocabulary for the target "
+                           "LoRA, injected into the request for the widest "
+                           "context. Chain a LoRA Vocab node here, or paste "
+                           "it inline."),
+                io.Combo.Input("skill", options=skills, default="<auto>",
+                    tooltip="<auto> resolves the skill by matching the "
+                           "target model name to skills/*.md. Pick a named "
+                           "skill to override."),
+                io.String.Input("extra_instructions", default="", multiline=True, optional=True,
+                    tooltip="Appended to the skill as highest-priority rules."),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF,
+                    control_after_generate=False,
+                    tooltip="Cache key: same seed reuses the cached output; "
+                           "change the seed to force a new LLM call."),
+            ],
+            outputs=[
+                io.String.Output(display_name="prompt"),
+                io.String.Output(display_name="negative_prompt"),
+                io.String.Output(display_name="skill_used"),
+            ],
+            hidden=[io.Hidden.unique_id],
+        )
+
+    @classmethod
+    def execute(cls, server_url, api_key, llm_model, target_model,
+                guidance_prompt, temperature, max_tokens,
+                model=None, images=None, image_caption="", lora_vocab="",
+                skill="<auto>", extra_instructions="", seed=0):
+        unique_id = cls.hidden.unique_id if cls.hidden else None
+
+        target = target_model
+        if model is not None and model.cached_patcher_init is not None:
+            target = os.path.basename(model.cached_patcher_init[1][0])
+
+        if not (guidance_prompt or "").strip():
+            raise ValueError("guidance_prompt is empty - say what to generate.")
+
+        system, skill_used = pick_skill(target, skill)
+        if (lora_vocab or "").strip():
+            system += ("\n\nLORA VOCABULARY (trigger words and prompt "
+                       "vocabulary for the target LoRA; prefer these tokens "
+                       "where they fit):\n" + lora_vocab.strip())
+        system += OUTPUT_CONTRACT
+        if (extra_instructions or "").strip():
+            system += "\n\nADDITIONAL USER RULES (highest priority):\n" + extra_instructions.strip()
+
+        user = "Target model: " + target + "\nRequest: " + guidance_prompt.strip()
+        if (image_caption or "").strip():
+            user = ("Caption of source image (the finished prompt must "
+                    "preserve everything anchored in it): " + image_caption.strip() +
+                    "\n" + user)
+
+        image_parts = [
+            {"type": "image_url",
+             "image_url": {"url": "data:image/jpeg;base64," + _encode_image(batch)}}
+            for batch in (images or {}).values() if batch is not None
+        ]
+        if image_parts:
+            user_content = [
+                {"type": "text",
+                 "text": "The source images are attached. The finished "
+                         "prompt must preserve everything anchored in them."
+                         "\n" + user},
+                *image_parts,
+            ]
+        else:
+            user_content = user
+
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_content},
+        ]
+
+        key = _cache_key(unique_id, seed, messages)
+        if key in _RESULT_CACHE:
+            return io.NodeOutput(*_RESULT_CACHE[key])
+
+        payload = {
+            "messages": messages,
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+            "stream": False,
+        }
+        llm_id = (llm_model or "").strip()
+        if llm_id:
+            payload["model"] = llm_id
+        if not llm_id or "qwen3" in llm_id.lower():
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+        headers = _headers(api_key)
+
+        url = _normalize_base_url(server_url) + "/v1/chat/completions"
+        resp = requests.post(url, json=payload, headers=headers, timeout=300)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"LLM server returned HTTP {resp.status_code} from {url}: "
+                f"{resp.text[:500]}")
+
+        data = resp.json()
+        try:
+            text = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError("Unexpected LLM response shape: " + json.dumps(data)[:500])
+
+        result = split_negative(_sanitize_output(text)) + (skill_used,)
+        _RESULT_CACHE[key] = result
+        return io.NodeOutput(*result)
+
+
+class LLMLoraVocab(io.ComfyNode):
+    """Emits the trigger words / prompt vocabulary of one LoRA (a
+    vocab/<name>.md file) so the prompt writer can inject it into the LLM
+    request."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="LLMLoraVocab",
+            display_name="LoRA Vocab",
+            category="LLM Prompt Writer",
+            description="Emit the trigger words / prompt vocabulary of one "
+                        "LoRA (vocab/<name>.md) for the prompt writer.",
+            inputs=[
+                io.Combo.Input("vocab_file", options=list_vocab(),
+                    tooltip="A vocab/*.md file: the trigger words and prompt "
+                           "vocabulary of one LoRA. Name files after the LoRA "
+                           "(better-boobs.md); symlink from the dataset "
+                           "folder to keep them in sync."),
+            ],
+            outputs=[io.String.Output(display_name="vocab")],
+        )
+
+    @classmethod
+    def execute(cls, vocab_file):
+        with open(os.path.join(VOCAB_DIR, vocab_file + ".md"), "r", encoding="utf-8") as f:
+            return io.NodeOutput(f.read().strip())
+
+
+NODE_CLASS_MAPPINGS = {
+    "LLMSkillPromptWriter": LLMSkillPromptWriter,
+    "LLMLoraVocab": LLMLoraVocab,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "LLMSkillPromptWriter": "LLM Skill Prompt Writer",
+    "LLMLoraVocab": "LoRA Vocab",
+}
+
+
+def _llm_request(body, path) -> tuple:
+    """One OpenAI-compatible call from the Connect/Test buttons. Returns
+    (status, payload dict)."""
+    url = _normalize_base_url(body.get("server_url", "")) + path
+    try:
+        resp = requests.get(url, headers=_headers(body.get("api_key", "")),
+                            timeout=15)
+    except requests.RequestException as error:
+        return 502, {"error": f"{url}: {error}"}
+    if resp.status_code != 200:
+        return resp.status_code, {"error": f"HTTP {resp.status_code}: {resp.text[:300]}"}
+    return 200, resp.json()
+
+
+@PromptServer.instance.routes.post("/llm_skill_prompt_writer/connect")
+async def llm_connect(request):
+    body = await request.json()
+    status, data = _llm_request(body, "/v1/models")
+    if status == 200:
+        models = sorted(m["id"] for m in data.get("data", []))
+        _save_settings({
+            "server_url": body.get("server_url", ""),
+            "api_key": body.get("api_key", ""),
+            "llm_models": models,
+        })
+        return web.json_response({"models": models})
+    return web.json_response(data, status=status)
+
+
+@PromptServer.instance.routes.post("/llm_skill_prompt_writer/test")
+async def llm_test(request):
+    body = await request.json()
+    payload = {
+        "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
+        "max_tokens": 16,
+        "stream": False,
+    }
+    llm_id = (body.get("llm_model") or "").strip()
+    if llm_id:
+        payload["model"] = llm_id
+    url = _normalize_base_url(body.get("server_url", "")) + "/v1/chat/completions"
+    try:
+        resp = requests.post(url, json=payload,
+                             headers=_headers(body.get("api_key", "")),
+                             timeout=60)
+    except requests.RequestException as error:
+        return web.json_response({"error": f"{url}: {error}"}, status=502)
+    if resp.status_code != 200:
+        return web.json_response(
+            {"error": f"HTTP {resp.status_code}: {resp.text[:300]}"},
+            status=resp.status_code)
+    _save_settings({
+        "server_url": body.get("server_url", ""),
+        "api_key": body.get("api_key", ""),
+        "llm_model": llm_id,
+    })
+    return web.json_response({"ok": True, "reply": resp.json()["choices"][0]["message"]["content"].strip()})
