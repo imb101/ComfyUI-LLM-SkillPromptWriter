@@ -367,14 +367,22 @@ class LLMLoraVocab(io.ComfyNode):
                            "vocabulary of one LoRA. Name files after the LoRA "
                            "(better-boobs.md); symlink from the dataset "
                            "folder to keep them in sync."),
+                io.String.Input("chained_vocab", optional=True,
+                    tooltip="Output of another LoRA Vocab node: chain vocab "
+                           "files together. The chained text is prepended, "
+                           "so wiring order is preserved (A -> B emits A's "
+                           "vocab, then B's)."),
             ],
             outputs=[io.String.Output(display_name="vocab")],
         )
 
     @classmethod
-    def execute(cls, vocab_file):
+    def execute(cls, vocab_file, chained_vocab=None):
         with open(os.path.join(VOCAB_DIR, vocab_file + ".md"), "r", encoding="utf-8") as f:
-            return io.NodeOutput(f.read().strip())
+            text = f.read().strip()
+        if chained_vocab and chained_vocab.strip():
+            text = chained_vocab.strip() + "\n\n" + text
+        return io.NodeOutput(text)
 
 
 NODE_CLASS_MAPPINGS = {

@@ -32,6 +32,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS prompts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT    NOT NULL UNIQUE,
+    starred    INTEGER NOT NULL DEFAULT 0,
     created_at TEXT    NOT NULL
 );
 
@@ -70,6 +71,10 @@ def _connect():
             if not _initialised:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(_SCHEMA)
+                # Databases created before starring existed lack the column.
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(prompts)")}
+                if "starred" not in cols:
+                    conn.execute("ALTER TABLE prompts ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
                 conn.commit()
                 _initialised = True
             conn.execute("PRAGMA foreign_keys=ON")
@@ -90,6 +95,7 @@ def list_prompts(keyword: str = "") -> list[dict]:
     if not keyword:
         sql = """
             SELECT p.name            AS name,
+                   p.starred         AS starred,
                    MAX(v.version)    AS latest_version,
                    MAX(v.created_at) AS updated_at,
                    0                 AS matches
@@ -103,6 +109,7 @@ def list_prompts(keyword: str = "") -> list[dict]:
         pattern = _like(keyword)
         sql = r"""
             SELECT p.name                              AS name,
+                   p.starred                           AS starred,
                    MAX(v.version)                      AS latest_version,
                    MAX(v.created_at)                   AS updated_at,
                    SUM(v.text LIKE ? ESCAPE '\')       AS matches
@@ -204,4 +211,15 @@ def delete_prompt(name: str) -> bool:
         return False
     with _connect() as conn:
         cur = conn.execute("DELETE FROM prompts WHERE name = ?", (name,))
+        return cur.rowcount > 0
+
+
+def set_starred(name: str, starred: bool) -> bool:
+    """Star/unstar a prompt. Returns whether the prompt exists."""
+    name = (name or "").strip()
+    if not name:
+        return False
+    with _connect() as conn:
+        cur = conn.execute("UPDATE prompts SET starred = ? WHERE name = ?",
+                           (1 if starred else 0, name))
         return cur.rowcount > 0

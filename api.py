@@ -62,3 +62,18 @@ def register_routes():
         except Exception as exc:
             logging.exception("[PromptLib] failed to delete prompt")
             return web.json_response({"error": str(exc)}, status=500)
+
+    @routes.post("/promptlib/star")
+    async def promptlib_star(request):
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "expected a JSON body"}, status=400)
+        body = body or {}
+        name = (body or {}).get("name", "")
+        starred = bool(body.get("starred", False))
+        try:
+            return web.json_response({"ok": store.set_starred(name, starred)})
+        except Exception as exc:
+            logging.exception("[PromptLib] failed to star prompt")
+            return web.json_response({"error": str(exc)}, status=500)

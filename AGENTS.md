@@ -16,7 +16,9 @@ All home-grown nodes live here, registered via `NODE_CLASS_MAPPINGS` in
   Autogrow input.
 - `promptlib.py` — `PromptLibPrompt`, the versioned prompt library node.
   Classic V1 (`{"ui": ..., "result": ...}` return, `VALIDATE_INPUTS`); keep
-  it V1.
+  it V1. Star/unstar and the starred-only filter are `serialize:false` JS
+  toggles backed by the `prompts.starred` column and `POST /promptlib/star`
+  — view state, never graph state.
 - `store.py` — its SQLite storage lives under the user directory
   (`user/promptlib/prompts.sqlite3`), never inside the pack folder, so pack
   moves and updates never touch saved prompts.
@@ -44,6 +46,9 @@ the user message ("Target model: ..."). No match falls back to `default.md`.
 - `LLMLoraVocab` emits the file text; chain it into the writer's
   `lora_vocab` input, which injects it into the system prompt after the
   skill and before the OUTPUT CONTRACT.
+- `LLMLoraVocab` also takes an optional `chained_vocab` input (another
+  vocab node's output) and prepends it, so wiring order is preserved when
+  chaining vocab files.
 - Storage is plain markdown, not OKF: the text goes straight into the prompt,
   so frontmatter would only add tokens.
 

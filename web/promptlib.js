@@ -24,9 +24,9 @@ function setOptions(widget, values) {
     widget.options.values = list;
 }
 
-async function fetchJson(path) {
+async function fetchJson(path, opts) {
     try {
-        const res = await api.fetchApi(path);
+        const res = await api.fetchApi(path, opts);
         if (!res.ok) return null;
         return await res.json();
     } catch (err) {
@@ -64,11 +64,14 @@ const fetchVersions = async (name, term) =>
 async function refreshPromptList(node) {
     const state = node._promptlib;
     const token = (state.listToken = (state.listToken || 0) + 1);
-    const prompts = await fetchPrompts(searchTerm(node));
+    const onlyStarred = !!widget(node, "starred_only")?.value;
+    const fetched = await fetchPrompts(searchTerm(node));
     // A response for an earlier keyword must not overwrite a later one.
-    if (token !== state.listToken) return prompts;
+    if (token !== state.listToken) return fetched;
+    const prompts = onlyStarred ? fetched.filter((p) => p.starred) : fetched;
     state.prompts = prompts;
     setOptions(widget(node, "saved_prompt"), [NEW_PROMPT, ...prompts.map((p) => p.name)]);
+    syncStarWidget(node);
     node.setDirtyCanvas(true, true);
     return prompts;
 }
@@ -191,6 +194,57 @@ function addSearchWidget(node, onSearch) {
     return searchWidget;
 }
 
+/**
+ * Star toggle + "starred only" filter for the selected prompt.
+ *
+ * Both are view state: `serialize: false` keeps them out of the saved
+ * workflow and the node's cache, like the search box.
+ */
+function addStarControls(node) {
+    const starWidget = node.addWidget("toggle", "star", false, async () => {
+        const selected = widget(node, "saved_prompt")?.value;
+        const name = selected && selected !== NEW_PROMPT
+            ? selected
+            : widget(node, "prompt_name")?.value;
+        if (!name) return;
+        await fetchJson("/promptlib/star", {
+            method: "POST",
+            body: JSON.stringify({ name, starred: starWidget.value }),
+        });
+        // Re-filter the dropdown: an unstarred prompt leaves a "starred
+        // only" list, and the toggle re-syncs from the refreshed state.
+        await refreshPromptList(node);
+    }, {
+        serialize: false,
+        tooltip: "Star the selected prompt. Star it again to unstar.",
+    });
+    const onlyWidget = node.addWidget("toggle", "starred_only", false,
+        () => refreshPromptList(node), {
+        serialize: false,
+        tooltip: "Only list starred prompts in the saved-prompt dropdown.",
+    });
+    starWidget.serialize = false;
+    onlyWidget.serialize = false;
+    // Keep the star controls with the search box, above the dropdowns.
+    for (const w of [starWidget, onlyWidget]) {
+        node.widgets.splice(node.widgets.indexOf(w), 1);
+    }
+    node.widgets.splice(1, 0, starWidget, onlyWidget);
+    node._widgetSlotsDirty = true;
+}
+
+/** Point the star toggle at the selected prompt's stored star state. */
+function syncStarWidget(node) {
+    const starWidget = widget(node, "star");
+    if (!starWidget) return;
+    const name = widget(node, "saved_prompt")?.value;
+    const prompt = name && name !== NEW_PROMPT
+        ? node._promptlib.prompts.find((p) => p.name === name)
+        : null;
+    starWidget.value = !!prompt?.starred;
+    node.setDirtyCanvas(true, true);
+}
+
 /** Chain onto a widget's existing callback rather than replacing it. */
 function onChange(widget, handler) {
     if (!widget) return;
@@ -219,6 +273,7 @@ app.registerExtension({
             node._promptlib = { prompts: [], versions: [], loadedFor: null };
 
             addSearchWidget(node, () => applySearch(node));
+            addStarControls(node);
 
             onChange(widget(node, "saved_prompt"), async (value) => {
                 const nameWidget = widget(node, "prompt_name");
@@ -227,10 +282,12 @@ app.registerExtension({
                 if (!value || value === NEW_PROMPT) {
                     if (nameWidget) nameWidget.value = "";
                     if (textWidget) textWidget.value = "";
+                    syncStarWidget(node);
                     await loadVersions(node, null);
                     return;
                 }
                 if (nameWidget) nameWidget.value = value;
+                syncStarWidget(node);
                 await loadVersions(node, value, { applyText: true });
             });
 

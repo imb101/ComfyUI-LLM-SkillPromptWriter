@@ -54,9 +54,11 @@ Per-LoRA vocabulary, one markdown file per LoRA in `vocab/`, named after the
 LoRA (e.g. `better-boobs.md` — symlink it from the dataset folder so edits
 stay in sync). The node lists the files in a dropdown and emits the file
 text; chain it into the writer's `lora_vocab` input so the LLM sees the
-LoRA's trigger words and prompt vocabulary as context. Plain markdown, not
-OKF: the text goes straight into the prompt, so frontmatter would only add
-tokens.
+LoRA's trigger words and prompt vocabulary as context. Vocab nodes chain
+into each other through the optional `chained_vocab` input — the chained
+text is prepended, so wiring order is preserved (A → B emits A's vocab,
+then B's). Plain markdown, not OKF: the text goes straight into the
+prompt, so frontmatter would only add tokens.
 
 ## Node: Prompt Library (category `utils/promptlib`)
 
@@ -70,6 +72,10 @@ version 1; edit and run again for version 2. Behaviors worth knowing:
 - Renaming files the text under the new name; the old prompt is left alone.
 - The `search` widget is frontend-only: it narrows both dropdowns, is never
   saved, and never invalidates the node's cache.
+- The ★ toggle stars the selected prompt, and the ★ starred-only toggle
+  then lists only starred prompts in the saved-prompt dropdown. Both are
+  view state like the search box (never saved into the workflow, never
+  invalidating the cache); stars live in the same SQLite file.
 - Right-click → **Refresh prompt library** pulls in prompts saved by
   another tab or node.
 
