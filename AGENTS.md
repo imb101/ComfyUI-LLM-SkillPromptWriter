@@ -24,6 +24,10 @@ All home-grown nodes live here, registered via `NODE_CLASS_MAPPINGS` in
   so progress streams like the native Generate Text node. The cache key
   carries the backend ("clip" vs the server URL), so HTTP and CLIP results
   never collide.
+- `clip.tokenize` must receive ONLY the image kwargs actually wired —
+  never `image=None`/`images=None`. The per-backend tokenizers (qwen35,
+  minimax) default `images=[]` and crash on `len(None)` when None is
+  passed explicitly.
 - `promptlib.py` — `PromptLibPrompt`, the versioned prompt library node.
   Classic V1 (`{"ui": ..., "result": ...}` return, `VALIDATE_INPUTS`); keep
   it V1. Star/unstar and the starred-only filter are `serialize:false` JS

@@ -335,10 +335,15 @@ class LLMSkillPromptWriter(io.ComfyNode):
                 clip_user = ("The source images are attached. The finished "
                              "prompt must preserve everything anchored in "
                              "them.\n" + user)
-            tokens = clip.tokenize(
-                clip_user, system_prompt=system,
-                image=image_tensors[0] if image_tensors else None,
-                images=image_tensors[1:] or None)
+            # The per-backend tokenizers crash on images=None (qwen35,
+            # minimax), so pass only what is wired and let their []
+            # defaults cover the rest.
+            token_kwargs: dict = {"system_prompt": system}
+            if image_tensors:
+                token_kwargs["image"] = image_tensors[0]
+                if len(image_tensors) > 1:
+                    token_kwargs["images"] = image_tensors[1:]
+            tokens = clip.tokenize(clip_user, **token_kwargs)
             text = _generate_text(
                 clip, tokens, unique_id,
                 do_sample=True, max_length=int(max_tokens),
