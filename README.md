@@ -143,7 +143,14 @@ or add freely and refresh the browser to update the `skill` dropdown.
 
 Seeded: anima, anima-turbo, 10eros, moss-image, yue2, minimax-music3,
 minimax-h3, ltx-2-3, wan2-2, big-love-pony2, sulphur-dev, qwen-rapid-aio,
-qwen-image-2-1, qwen-image-2-1-edit, flux2-klein, krea2, ideogram4, default.
+qwen-image-2-1, qwen-image-2-1-edit, flux2-klein, krea2, ideogram4,
+ideogram-4-6, default.
+
+- `ideogram-4-6` emits the model's structured JSON caption as the positive
+  prompt (minified, one line) and always `NEGATIVE: none` — Ideogram 4.6 has
+  no classifier-free guidance. With a wired image or `image_caption` it
+  switches to the instruction-caption schema (change + keep lists) instead of
+  the full-image caption.
 
 `qwen-image-2-1-edit` is not auto-selected (auto resolves to the generate
 skill); pick it in the `skill` dropdown for Qwen-Image edit jobs, and pair it
