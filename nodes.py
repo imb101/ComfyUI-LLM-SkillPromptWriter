@@ -270,7 +270,12 @@ class LLMSkillPromptWriter(io.ComfyNode):
         if kind == "server":
             backend = _normalize_base_url(connection.get("server_url", ""))
         elif kind == "clip":
-            backend = "clip"
+            clip_obj = connection["clip"]
+            # Model identity in the cache key: class name covers the encoder
+            # type, id() covers the loaded file (ComfyUI's model pool hands
+            # out a distinct CLIP object per text-encoder file) — switching
+            # the Load CLIP model forces regeneration.
+            backend = f"clip:{type(clip_obj).__name__}:{id(clip_obj)}"
         else:
             raise ValueError("Wire an LLM Connection (Server) or LLM "
                              "Connection (CLIP) node into the connection "
@@ -348,6 +353,17 @@ class LLMSkillPromptWriter(io.ComfyNode):
                 clip, tokens, unique_id,
                 do_sample=True, max_length=int(max_tokens),
                 temperature=float(temperature), seed=int(seed))
+            # Strip reasoning exactly like the native Generate Text node:
+            # The close tag ends reasoning; with no close tag and no
+            # opened think block at the start, the whole output is the answer.
+            # Our prompt never opens a thinking block (chat template
+            # pre-closes it), so the native node's prompt-tail fallback
+            # can't apply here.
+            generated = text
+            reasoning, sep, text = text.partition("</think>")
+            if not sep and not reasoning.lstrip().startswith("<think>"):
+                reasoning, text = "", generated
+            text = text.strip()
         else:
             payload = {
                 "messages": messages,
